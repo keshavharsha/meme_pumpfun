@@ -57,21 +57,7 @@ function evaluateToken({
     };
   }
 
-  if (tokenAgeSec < config.minTokenAgeSeconds) {
-    return {
-      shouldEnter: false,
-      score: -999,
-      reasons: ["token too fresh, waiting for candle confirmation"],
-    };
-  }
-
-  if (tokenAgeSec > config.maxTokenAgeSeconds) {
-    return {
-      shouldEnter: false,
-      score: -999,
-      reasons: ["token too old for early-entry strategy"],
-    };
-  }
+  // Age gating intentionally disabled by user request.
 
   if (latestMcUsd < config.minEntryMc || latestMcUsd > config.maxEntryMc) {
     return {

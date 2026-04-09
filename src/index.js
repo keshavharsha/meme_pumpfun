@@ -3,6 +3,8 @@ const { loadBlacklist } = require("./blacklist");
 const { evaluateToken } = require("./filterEngine");
 const { LiveFeed } = require("./liveFeed");
 const { PaperTrader } = require("./paperTrader");
+const { LiveTrader } = require("./liveTrader");
+const { RaydiumGraduationFeed } = require("./raydiumGraduationFeed");
 const { EventDb } = require("./db");
 const config = require("./config");
 
@@ -11,15 +13,41 @@ const db = new EventDb(config.dbPath);
 const tableOpenCounts = new Map();
 const mintToTable = new Map();
 const candidateTables = Array.from({ length: config.tableCount }, () => []);
-const trader = new PaperTrader(config, db, {
+const isLiveMode = config.tradingMode === "live";
+if (!["paper", "live"].includes(config.tradingMode)) {
+  throw new Error(`Invalid TRADING_MODE=${config.tradingMode}. Use paper or live.`);
+}
+if (isLiveMode) {
+  if (!config.walletPrivateKey) {
+    throw new Error("WALLET_PRIVATE_KEY is required when TRADING_MODE=live (Jupiter swaps)");
+  }
+  if (!config.solanaRpcUrl) {
+    throw new Error("SOLANA_RPC_URL is required when TRADING_MODE=live");
+  }
+}
+const trader = (isLiveMode ? new LiveTrader(config, db, {
   onClose: (mint) => {
     const tableId = mintToTable.get(mint);
     if (tableId === undefined) return;
     tableOpenCounts.set(tableId, Math.max(0, (tableOpenCounts.get(tableId) || 0) - 1));
     mintToTable.delete(mint);
   },
-});
+}) : new PaperTrader(config, db, {
+  onClose: (mint) => {
+    const tableId = mintToTable.get(mint);
+    if (tableId === undefined) return;
+    tableOpenCounts.set(tableId, Math.max(0, (tableOpenCounts.get(tableId) || 0) - 1));
+    mintToTable.delete(mint);
+  },
+}));
 const feed = new LiveFeed(config.websocketUrl, config.subscribeAllTrades);
+const graduationFeeds =
+  isLiveMode && config.raydiumGraduatedEnabled
+    ? config.graduationProgramIds.map(
+        (pid, idx) => new RaydiumGraduationFeed(config.solanaRpcUrl, pid, `program-${idx + 1}`)
+      )
+    : [];
+const graduatedMints = new Map();
 
 const tokenState = new Map();
 
@@ -31,6 +59,16 @@ function getTableId(mint) {
   return hash % config.tableCount;
 }
 
+function tableIdForCoin(mint, mcUsd = 0) {
+  const bands = Array.isArray(config.tableMcBands) ? config.tableMcBands : [];
+  if (bands.length > 0 && Number.isFinite(mcUsd) && mcUsd > 0) {
+    const idx = bands.findIndex((b) => mcUsd >= b.min && mcUsd < b.max);
+    if (idx >= 0) return idx % config.tableCount;
+    if (mcUsd >= bands[bands.length - 1].max) return (bands.length - 1) % config.tableCount;
+  }
+  return getTableId(mint);
+}
+
 function upsertTableCandidate(tableId, candidate) {
   const table = candidateTables[tableId];
   const idx = table.findIndex((c) => c.mint === candidate.mint);
@@ -38,6 +76,21 @@ function upsertTableCandidate(tableId, candidate) {
   else table.push(candidate);
   table.sort((a, b) => b.score - a.score || b.mc - a.mc);
   if (table.length > config.candidatesPerTable) table.length = config.candidatesPerTable;
+}
+
+function markGraduated(mint) {
+  if (!mint) return;
+  graduatedMints.set(mint, Date.now() + config.graduatedMintTtlSeconds * 1000);
+}
+
+function isSourceAllowed(mint, state) {
+  const mode = config.coinSourceMode;
+  if (mode === "all") return true;
+  const aboutToMigrate = (state?.maxCurveSol || 0) >= config.migrationCurveSolThreshold;
+  const graduated = graduatedMints.has(mint);
+  if (mode === "about-to-migrate") return aboutToMigrate;
+  if (mode === "graduated") return graduated;
+  return aboutToMigrate || graduated;
 }
 
 function getState(mint) {
@@ -49,7 +102,10 @@ function getState(mint) {
       seenSlots: new Set(),
       bundledSnipers: 0,
       latestMcUsd: 0,
+      maxCurveSol: 0,
+      markedMigrateWatch: false,
       skipLogAt: 0,
+      surfacedAtListenMc: false,
     });
   }
   return tokenState.get(mint);
@@ -129,11 +185,23 @@ function getStats(state) {
 }
 
 feed.on("open", () => {
-  console.log(`[BOOT] Live paper trader started on ${config.websocketUrl}`);
+  console.log(`[BOOT] ${isLiveMode ? "LIVE" : "PAPER"} trader started on ${config.websocketUrl}`);
   console.log(
-    `[BOOT] config tradeSize=${config.tradeSizeSol} SOL minScore=${config.minScoreToEnter} TP1=${config.takeProfit1Pct}% TP2=${config.takeProfit2Pct}% SL=${config.stopLossPct}%`
+    `[BOOT] config mode=${config.tradingMode} tradeSize=${config.tradeSizeSol} SOL minScore=${config.minScoreToEnter} TP1=${config.takeProfit1Pct}% TP2=${config.takeProfit2Pct}% SL=${config.stopLossPct}%`
   );
   console.log(`[BOOT] event db path ${config.dbPath}`);
+  if (isLiveMode) {
+    console.log(
+      `[BOOT] live Jupiter guardrails slippage<=${config.liveMaxSlippageBps}bps dailyLoss<=${config.liveMaxDailyLossSol} streak<=${config.liveMaxLossStreak} killSwitch=${config.liveKillSwitch}`
+    );
+  }
+  console.log(
+    `[BOOT] source mode=${config.coinSourceMode} migrateCurve>=${config.migrationCurveSolThreshold} raydiumGraduated=${config.raydiumGraduatedEnabled}`
+  );
+  if (graduationFeeds.length) {
+    for (const gf of graduationFeeds) gf.start();
+    console.log(`[BOOT] Graduation logs enabled programs=${config.graduationProgramIds.join(",")}`);
+  }
 });
 
 feed.on("close", () => {
@@ -144,19 +212,58 @@ feed.on("error", (err) => {
   console.log("[WS-ERROR]", err.message || err);
 });
 
+for (const gf of graduationFeeds) {
+  gf.on("graduated", ({ mint, signature, source }) => {
+    markGraduated(mint);
+    feed.subscribeMintTrades(mint);
+    const state = getState(mint);
+    if (!state.tokenMeta) {
+      state.tokenMeta = {
+        mint,
+        name: "Graduated",
+        symbol: "GRAD",
+        creator: source || "graduation",
+        initialBuySol: 0,
+      };
+      state.createdAt = Date.now() - (config.minTokenAgeSeconds + 1) * 1000;
+    }
+    upsertTableCandidate(tableIdForCoin(mint, state.latestMcUsd || 0), {
+      mint,
+      symbol: state.tokenMeta?.symbol || "GRAD",
+      score: config.minScoreToEnter,
+      mc: state.latestMcUsd || config.minListenMc,
+      ts: Date.now(),
+    });
+    console.log(`[GRADUATED] mint=${mint} source=${source || "program"} sig=${signature}`);
+  });
+  gf.on("error", (err) => {
+    console.log("[GRADUATION-ERROR]", err.message || err);
+  });
+}
+
 feed.on("newToken", (tokenMeta) => {
   const state = getState(tokenMeta.mint);
   state.tokenMeta = tokenMeta;
   state.createdAt = Date.now();
-  console.log(
-    `[NEW] ${tokenMeta.mint} ${tokenMeta.symbol || ""} ${tokenMeta.name || ""} creator=${
-      tokenMeta.creator || "unknown"
-    }`
-  );
 });
 
-feed.on("trade", (trade) => {
+feed.on("trade", async (trade) => {
+  const effectiveMc = trade.mcIsProxy
+    ? trade.marketCapUsd * config.mcProxyMultiplier
+    : trade.marketCapUsd;
+  const hasOpenPosition = trader.hasPosition(trade.mint);
+
   const state = getState(trade.mint);
+  const candidateMcForGates = Math.max(effectiveMc || 0, state.latestMcUsd || 0);
+  state.maxCurveSol = Math.max(state.maxCurveSol || 0, trade.curveSol || 0);
+  if ((trade.curveSol || 0) >= config.migrationCurveSolThreshold && !state.markedMigrateWatch) {
+    state.markedMigrateWatch = true;
+    feed.subscribeMintTrades(trade.mint);
+    console.log(`[MIGRATE-WATCH] ${trade.mint} curveSol=${(trade.curveSol || 0).toFixed(2)}`);
+  }
+  if (!hasOpenPosition && !isSourceAllowed(trade.mint, state)) return;
+  if (!hasOpenPosition && candidateMcForGates < config.minListenMc) return;
+
   if (!state.tokenMeta) {
     state.tokenMeta = {
       mint: trade.mint,
@@ -169,10 +276,15 @@ feed.on("trade", (trade) => {
     state.createdAt = Date.now() - (config.minTokenAgeSeconds + 1) * 1000;
     console.log(`[DISCOVER] ${trade.mint} inferred from live trade flow`);
   }
-  const effectiveMc = trade.mcIsProxy
-    ? trade.marketCapUsd * config.mcProxyMultiplier
-    : trade.marketCapUsd;
   state.latestMcUsd = effectiveMc || state.latestMcUsd || 0;
+  if (!state.surfacedAtListenMc && state.latestMcUsd >= config.minListenMc) {
+    state.surfacedAtListenMc = true;
+    console.log(
+      `[NEW-LISTEN] ${trade.mint} ${state.tokenMeta?.symbol || ""} ${state.tokenMeta?.name || ""} mc=$${state.latestMcUsd.toFixed(
+        2
+      )} creator=${state.tokenMeta?.creator || "unknown"}`
+    );
+  }
   state.trades.push({
     ts: Date.now(),
     side: trade.side,
@@ -190,8 +302,8 @@ feed.on("trade", (trade) => {
     }
   }
 
-  if (trader.hasPosition(trade.mint)) {
-    trader.onMarketUpdate(trade.mint, state.latestMcUsd);
+  if (hasOpenPosition) {
+    await trader.onMarketUpdate(trade.mint, state.latestMcUsd);
     return;
   }
 
@@ -199,7 +311,7 @@ feed.on("trade", (trade) => {
     return;
   }
   const stats = getStats(state);
-  const tableId = getTableId(trade.mint);
+  const tableId = tableIdForCoin(trade.mint, state.latestMcUsd);
   const tableOpenCount = tableOpenCounts.get(tableId) || 0;
 
   const tokenAgeSec = (Date.now() - state.createdAt) / 1000;
@@ -254,7 +366,7 @@ feed.on("trade", (trade) => {
     ts: Date.now(),
   });
 
-  const opened = trader.openPosition(
+  const opened = await trader.openPosition(
     trade.mint,
     state.tokenMeta,
     state.latestMcUsd,
@@ -268,19 +380,27 @@ feed.on("trade", (trade) => {
 });
 
 setInterval(() => {
-  trader.closeStalePositions();
-  const closed = trader.tradeLog.length;
-  if (closed > 0) {
-    const wins = trader.tradeLog.filter((t) => t.pnlPct > 0).length;
-    const net = trader.tradeLog.reduce((sum, t) => sum + t.realizedSol, 0);
-    const inactiveExits = trader.tradeLog.filter((t) => t.reason === "inactive-feed").length;
-    console.log(
-      `[STATS] open=${trader.getOpenPositionsCount()} closed=${closed} wins=${wins} winRate=${(
-        (wins / closed) *
-        100
-      ).toFixed(1)}% inactiveExits=${inactiveExits} net=${net.toFixed(4)} SOL balance=${trader.balanceSol.toFixed(4)} SOL`
-    );
-  }
+  void (async () => {
+    if (isLiveMode && typeof trader.refreshSolBalance === "function") {
+      await trader.refreshSolBalance();
+    }
+    await trader.closeStalePositions().catch((err) => {
+      console.log("[CLOSE-STALE-ERROR]", err.message || err);
+    });
+    const closed = trader.tradeLog.length;
+    if (closed > 0) {
+      const wins = trader.tradeLog.filter((t) => t.pnlPct > 0).length;
+      const net = trader.tradeLog.reduce((sum, t) => sum + t.realizedSol, 0);
+      const inactiveExits = trader.tradeLog.filter((t) => t.reason === "inactive-feed").length;
+      const balStr = Number.isFinite(trader.balanceSol) ? trader.balanceSol.toFixed(4) : "n/a";
+      console.log(
+        `[STATS] open=${trader.getOpenPositionsCount()} closed=${closed} wins=${wins} winRate=${(
+          (wins / closed) *
+          100
+        ).toFixed(1)}% inactiveExits=${inactiveExits} net=${net.toFixed(4)} SOL balance=${balStr} SOL`
+      );
+    }
+  })();
 }, 15000);
 
 setInterval(() => {
@@ -301,5 +421,12 @@ setInterval(() => {
   }
   console.log("[TABLES] rotated candidate tables");
 }, config.tableResetSeconds * 1000);
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [mint, expiresAt] of graduatedMints.entries()) {
+    if (expiresAt <= now) graduatedMints.delete(mint);
+  }
+}, 30000);
 
 feed.connect();

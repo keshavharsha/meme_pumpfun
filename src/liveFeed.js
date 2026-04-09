@@ -96,6 +96,7 @@ class LiveFeed {
             side: data.txType || data.side || "unknown",
             marketCapUsd: mc.value,
             mcIsProxy: mc.isProxy,
+            curveSol: safeNum(data.vSolInBondingCurve, 0),
             trader: data.traderPublicKey || "",
             slot: data.slot || 0,
             solAmount: safeNum(data.solAmount, 0),

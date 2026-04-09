@@ -21,7 +21,7 @@ class PaperTrader {
     return this.positions.has(mint);
   }
 
-  openPosition(mint, tokenMeta, entryMcUsd, score, reasons) {
+  async openPosition(mint, tokenMeta, entryMcUsd, score, reasons) {
     if (this.balanceSol < this.config.tradeSizeSol) {
       console.log(`[SKIP-BALANCE] ${mint} not enough SOL for paper position`);
       return false;
@@ -62,7 +62,7 @@ class PaperTrader {
     return true;
   }
 
-  onMarketUpdate(mint, currentMcUsd) {
+  async onMarketUpdate(mint, currentMcUsd) {
     const position = this.positions.get(mint);
     if (!position) return;
 
@@ -83,43 +83,51 @@ class PaperTrader {
         `[TP1] ${mint} ${position.symbol} pnl=${pnlPct.toFixed(1)}% age=${ageSec.toFixed(1)}s`
       );
     }
+    if (
+      this.config.targetExitMc > 0 &&
+      position.entryMcUsd < this.config.targetExitMc &&
+      currentMcUsd >= this.config.targetExitMc
+    ) {
+      await this.closePosition(mint, currentMcUsd, "target-mc-hit");
+      return;
+    }
 
     if (pnlPct >= this.config.takeProfit2Pct) {
-      this.closePosition(mint, currentMcUsd, "tp2");
+      await this.closePosition(mint, currentMcUsd, "tp2");
       return;
     }
 
     if (pnlPct <= this.config.stopLossPct) {
-      this.closePosition(mint, currentMcUsd, "stop-loss");
+      await this.closePosition(mint, currentMcUsd, "stop-loss");
       return;
     }
 
     if (peakDropPct >= this.config.emergencyPeakDropPct) {
-      this.closePosition(mint, currentMcUsd, "peak-drop-stop");
+      await this.closePosition(mint, currentMcUsd, "peak-drop-stop");
       return;
     }
 
     if (position.profitLockArmed && pnlPct <= this.config.lockProfitFloorPct) {
-      this.closePosition(mint, currentMcUsd, "profit-lock-stop");
+      await this.closePosition(mint, currentMcUsd, "profit-lock-stop");
       return;
     }
 
     if (ageSec >= this.config.timeStopSeconds && pnlPct < 20) {
-      this.closePosition(mint, currentMcUsd, "time-stop");
+      await this.closePosition(mint, currentMcUsd, "time-stop");
     }
   }
 
-  closeStalePositions() {
+  async closeStalePositions() {
     const now = Date.now();
     for (const [mint, pos] of this.positions.entries()) {
       const inactiveSec = (now - pos.lastUpdateAt) / 1000;
       if (inactiveSec >= this.config.inactiveSecondsForTimeStop) {
-        this.closePosition(mint, pos.entryMcUsd, "inactive-feed");
+        await this.closePosition(mint, pos.entryMcUsd, "inactive-feed");
       }
     }
   }
 
-  closePosition(mint, exitMcUsd, reason) {
+  async closePosition(mint, exitMcUsd, reason) {
     const position = this.positions.get(mint);
     if (!position) return;
 
